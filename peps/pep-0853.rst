@@ -1,0 +1,437 @@
+PEP: 853
+Title: An API for JIT compilers in CPython
+Author: Mark Shannon <mark.shannon@arm.com>,
+        Kevin Newton <kddnewton@meta.com>,
+        Dino Viehland <dinoviehland@meta.com>,
+        Diego Russo <diego.russo@arm.com>
+Status: Draft
+Type: Standards Track
+Created: 07-Dec-2026
+Python-Version: 3.16
+
+Abstract
+========
+
+This PEP proposes a CPython API for just-in-time (JIT) compilers. The API
+allows a JIT to receive triggers when code gets hot, to attach machine code
+to Python functions or bytecode, to transfer execution between compiled code
+and the interpreter, and to receive notification when key objects have changed.
+
+The design generalizes the mechanisms used by CPython's existing JIT. It
+supports both function-based and tracing JITs without requiring anything of
+the compiler architecture or intermediate representation. It assumes guaranteed
+tail calls are available on platforms that support JITs.
+
+**The API has zero runtime cost when no JIT is active.**
+Counters and callbacks are activate only when a JIT is registered.
+A build that supports loading a JIT retains the ordinary interpreter execution
+path when that facility is unused.
+
+This PEP does not change Python language semantics or require programs to use
+a JIT.
+
+Motivation
+==========
+
+There are currently at least two active JIT compilers for CPython, and there
+are many more no longer active.
+
+Supporting JITs, whether active, inactive or future, does not require
+maintaining them in CPython, although that has its advantages, but it does
+require that CPython provide a well defined and complete interface for JIT
+compilers.
+
+From the lessons learned from CPython's
+:pep:`own JIT <744>`, Meta's
+`CinderX <https://github.com/facebookincubator/cinderx>`__,
+and other historical JITs, we can specify an API to support the all past,
+present and, hopefully, future JITs.
+
+Without a sufficient API, each JIT must supply its own integration with
+interpreter internals. Providing the shared infrastructure in CPython lets
+compiler developers work on their compilers and lets users select a JIT
+without requiring a separate interpreter fork.
+
+The :pep:`frame evaluation API introduced by PEP 523 <523>`
+provides a way to replace frame evaluation. While that has been helpful
+for implementing JITs, it is neither sufficient nor efficient for existing JITs.
+A JIT needs both finer control, and more information:
+entry into an existing frame, triggering on a hot loop, resumption at a
+particular instruction, and coordination with invalidation and monitoring.
+Those services should have an explicit contract.
+
+The location in which CPython's own JIT is maintained is a separate decision.
+Whether a compiler is maintained inside or outside the repository, CPython
+needs to provide the runtime interface on which it depends.
+
+The interpreter provides execution and lifetime management. The JIT chooses
+what to compile, when to compile it, how to optimize it, and how to generate
+machine code. A JIT is not required to follow the design of CPython's
+existing JIT.
+
+Rationale
+=========
+
+Reuse the executor model
+------------------------
+
+CPython already supports attaching machine code to an interpreter instruction,
+entering that code, and managing its lifetime. The
+`CPython JIT documentation <https://github.com/python/cpython/blob/main/InternalDocs/jit.md>`__
+describes that design. This PEP reuses some of those mechanisms rather
+than requiring every JIT to replace the evaluation loop.
+
+Use tail calls for execution transfers
+--------------------------------------
+
+All major compilers on all major platforms now support explicit tailcalls in C.
+We already leverage this for better performance in the interpreter.
+By requiring that any platform with JIT support has tailcalls, we get the
+following advantages:
+
+* fast interpreter-to-jit transfers
+* fast jit-to-interpreter transfers
+* patchable interpreters
+* it does not grow the native stack when entering jitted code.
+
+The API uses the tailcall calling convention for these transfers. Guaranteed
+tail calls may be assumed on every platform on which this JIT API is supported.
+This avoids trampolines or excessive stack use. It also keeps unwinding support
+manageable, as only the mapping from instruction pointer to 'jit' need be
+maintained. Frame pointers are unchanged.
+
+Pay for the interface only when it is used
+------------------------------------------
+
+Unless the JIT is enabled, the interpreter will not update any counters nor
+perform any other bookkeeping related to the JIT.
+
+Specification
+=============
+
+The proposed API is added to the unstable API.
+
+Registering the JIT
+-------------------
+
+.. code-block:: c
+
+    typedef void (*PyJIT_CodeDealloc)(char *machine_code);
+
+    typedef int (*PyJIT_Trigger)(
+        PyThreadState *tstate,
+        PyCodeObject *code,
+        uint32_t byte_offset,
+        _PyInterpreterFrame *frame);
+
+    typedef struct {
+        const char *name; // Informational only
+        uint16_t function_threshold;
+        uint16_t back_edge_threshold;
+        bool branch_counters;
+        PyJIT_Trigger function_trigger;
+        PyJIT_Trigger back_edge_trigger;
+    } PyJitSpec;
+
+
+    int PyUnstable_JIT_Register(PyJitSpec *spec);
+    int PyUnstable_JIT_Enable(bool);
+
+Registering a JIT can be done once per process, and does need an attached thread
+state. Enabling or disabling the JIT must be done with an attached thread state.
+
+PyJitSpec
+~~~~~~~~~
+
+The PyJitSpec struct has the following fields:
+
+* ``name``: a name for presentation and debugging
+* ``function_threshold``: the number of times the code object for a function must be
+  called before the ``function_trigger`` function is called. Setting this to zero,
+  turns off function threshold counting.
+
+  * Note that all functions sharing the same code object share the same counter.
+
+* ``back_edge_threshold``: the number of times a funcback edge must be hit
+  before the ``back_edge_trigger`` function is called. Setting this to zero,
+  turns off back-edge threshold counting.
+* ``branch_counters``: whether the VM should record conditional branch counters
+* ``function_trigger``: the function called when the ``function_threshold`` is
+  reached. It is passed the thread state, the code object, the offset of the
+  current instruction (in bytes) and the currently executing frame
+* ``back_edge_trigger``: the function called when the ``back_edge_threshold`` is
+  reached. Takes the same arguments as ``function_trigger``
+
+
+Attaching and detaching machine code
+------------------------------------
+
+.. code-block:: c
+
+    typedef struct {
+        PyObject_VAR_HEAD;
+        uint32_t vm_use1[2];
+        void * vm_use2;
+        char *machine_code;
+        /* Data for the JIT goes here */
+    } PyJITCodeObject;
+
+    int PyJIT_AttachCode(
+        PyCodeObject *code,
+        uint32_t byte_offset,
+        PyJITCodeObject *jit_code);
+
+    int PyJIT_AttachFunction(
+        PyFunctionObject *func,
+        PyJITCodeObject *jit_call);
+
+    void PyUnstable_JIT_DetachCode(PyJITCodeObject *jit_code);
+
+
+To attach machine code to a code object use ``PyJIT_AttachCode`` passing the code
+object, byte offset to attach the code at and the ``PyJITCodeObject`` object.
+
+To attach machine code to a function object use ``PyJIT_AttachFunction``, passing
+the function and the ``PyJITCodeObject`` object.
+
+PyJIT_AttachCode
+~~~~~~~~~~~~~~~~
+
+Attaches a ``PyJITCodeObject`` to a code object. The VM will manage the lifetime
+of ``PyJITCodeObject``\ s using normal reference counting. The code can be
+detached from the code object by calling ``PyJIT_DetachCode``. If the code
+object is deallocated, all attached jit code will be detached, and eventually
+deallocated.
+
+PyJIT_AttachFunction
+~~~~~~~~~~~~~~~~~~~~
+
+Attaches a ``PyJITCode`` to a function object as its ``vectorcall``. The VM will
+manage the lifetime of the ``PyJITCode`` struct and attached ``PyJITDataObject``
+object. The machine code can be detached from the code object by calling
+``PyJIT_DetachCode``. If the function object is deallocated, the attached jit
+code will be detached, and eventually deallocated.
+
+PyJIT_DetachCode
+~~~~~~~~~~~~~~~~
+
+Detaching jit code will not immediately free it, as the code may be executing,
+or the VM may not be a state where deallocation can safely occur.
+
+Expectations of JITs
+--------------------
+
+The specification does not formalize the behavior of JITs, just the interface,
+but users will expect that the presence of a JIT does not change the semantics
+of their programs, nor degrade the monitoring and debugging
+capabilities of the VM.
+
+Semantic equivalence
+~~~~~~~~~~~~~~~~~~~~
+
+JIT generated machine code should behave in a way that is as if the
+replaced bytecode were executed in the interpreter
+
+Support for ``sys.monitoring``, ``sys.settrace``, and ``sys.setprofile``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Monitoring should continue to work. The simplest way for a JIT to support this
+is to simply fall back to the interpreter when monitoring is enabled.
+New watchers are added to enable this.
+
+Supporting out-of-process profilers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+JITs should register their blocks of machine code, so that profilers can
+identify them. Jitted machine code should not touch the machine frame pointer,
+so that unwinders can continue to unwind past the jitted machine code.
+
+New watchers
+------------
+
+Class watchers
+~~~~~~~~~~~~~~
+
+.. code-block:: c
+
+    typedef enum {
+        PY_CLASS_EVENT_CREATE,
+        PY_CLASS_EVENT_MODIFY,
+        PY_CLASS_EVENT_DESTROY
+    } PyClassEvent;
+
+    typedef int (*PyClass_WatchCallback)(
+      PyClassEvent event,
+      PyTypeObject* cls);
+
+    int PyClass_AddWatcher(PyClass_WatchCallback);
+    int PyClass_ClearWatcher(int watcher_id);
+    int PyClassWatch(int watcher_id, PyObject* cls);
+
+
+New code watcher event
+~~~~~~~~~~~~~~~~~~~~~~
+
+The ``PY_CODE_EVENT_MONITOR`` event is triggered by
+``sys.monitoring.set_local_event()``
+
+Monitoring watchers
+~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: c
+
+    typedef enum {
+        PY_MONITORING_EVENT_SET_EVENTS,
+        PY_MONITORING_EVENT_RESTART
+    } PyMonitoringEvent;
+
+    typedef int (*PyMonitoring_WatchCallback)(
+        PyMonitoringEvent event,
+        int event_set);
+
+    int PyMonitoring_AddWatcher(PyMonitoring_WatchCallback);
+    int PyMonitoring_ClearWatcher(int watcher_id);
+
+
+**Watchers must not change the state of the virtual machine.**
+Watchers can be called at any point, even when the virtual machine is not in
+a consistent state. Watchers should take particular care not to run Python
+or C extension code. For example, ``Py_DECREF`` must not be called, as it could
+run finalizers. ``PyJIT_DetachCode()`` is designed to be safely be called from
+watchers as it defers deallocation of objects until it is safe.
+
+Transfer of control
+-------------------
+
+.. code-block:: c
+
+    typedef PyObject* (*py_dispatch)(
+        _PyInterpreterFrame *frame,
+        _PyStackRef *stack_pointer,
+        PyThreadState *tstate,
+        _Py_CODEUNIT *next_instr,
+        uintptr_t datum,
+        const void *ignore
+    );
+
+
+The above ``py_dispatch`` function is the *tailcall* function prototype used by
+the interpreter to enter the JIT and for the JIT to re-enter the interpreter.
+
+Interpreter to JIT
+~~~~~~~~~~~~~~~~~~
+
+The ``next_instr`` is the pointer to the instruction that would have been
+executed had execution remained in the interpreter. The values passed in
+the ``datum`` and ``ignore`` arguments are not defined and should be ignored.
+
+JIT to the interpreter
+~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: c
+
+    PyObject *PyUnstable_ReenterInterpreter(
+        _PyInterpreterFrame *frame,
+        _PyStackRef *stack_pointer,
+        PyThreadState *tstate,
+        _Py_CODEUNIT *next_instr,
+        uintptr_t datum,
+        const void *ignore
+    );
+
+
+To re-enter the interpreter, the jit generated machine code should *tail* call
+the ``PyUnstable_ReenterInterpreter`` function.
+
+* The ``next_instr`` should point to the next instruction to be executed.
+* The ``ignore`` argument will be ignored; it can be safely left uninitialized.
+* The ``datum`` should be zero to continue normal execution, or non-zero if an
+  exception has been raised.
+
+.. note::
+
+   For transfer of control within the interpreter, the ``datum`` is the ``oparg``
+   of the instruction about to be executed.
+
+
+Installing new interpreters
+---------------------------
+
+It may be necessary to replace the entire interpreter, for tracing or profiling,
+to gather necessary information before compilation.
+
+.. code-block:: c
+
+    #define Py_DEFAULT_INTERPRETER_DISPATCH_TABLE_ID 0
+
+    int PyUnstable_RegisterDispatchTable(
+        PyInterpreterState *interp,
+        const py_dispatch table[256]
+    );
+
+    PyObject *PyUnstable_SwitchDispatchTable(
+        _PyInterpreterFrame *frame,
+        _PyStackRef *stack_pointer,
+        PyThreadState *tstate,
+        _Py_CODEUNIT *next_instr,
+        uintptr_t dispatch_table_id,
+        const void *ignore
+    );
+
+
+To switch interpreter, *tail* call ``PyUnstable_SwitchDispatchTable`` passing
+the registered dispatch table ID.
+
+
+Replacing uses of PEP 523
+-------------------------
+
+Being able to install new interpreters offers all the capabilities of PEP 523,
+but with a lower maintenance burden. Much of the work needed to implement a
+PEP 523 interpreter is busy work, duplicating the work that the VM already does.
+To replace the ``_PyInterpreterState_SetEvalFrameFunc`` function, the
+``PyUnstable_SetDefaultDispatchTable`` is provided.
+
+.. code-block:: c
+
+    int PyUnstable_SetDefaultDispatchTable(PyInterpreterState *interp, int ID);
+
+
+The typical work of a PEP 523 is to set up some state, then delegate to the
+default interpreter.
+
+Entry to functions can be handled by replacing the ``RESUME`` function. Exit from
+the function can be handled by replacing the ``RETURN_VALUE`` and ``YIELD_VALUE``
+functions, plus the ``UNWIND`` function for when an Exception is raised and not
+handled.
+
+The opcodes of the above instructions will be given fixed values:
+
+* ``RESUME``: 0
+* ``RETURN_VALUE``: 1
+* ``YIELD_VALUE``: 2
+* ``UNWIND``: 255
+
+There are no plans to remove PEP 523.
+
+Security implications
+=====================
+
+This PEP has no direct security implications; there is nothing that can be
+done with the new API that cannot be done by any C extension.
+
+However, the JIT itself may have bugs that can be exploited.
+Like any third party extension, users should make sure that they trust the
+software that they install before using it.
+
+Reference implementation
+========================
+
+Much of the implementation of this PEP is already in CPython. The PEP specifies
+what should be retained, rather that what needs to be added.
+
+Copyright
+=========
+
+This document is placed in the public domain or under the CC0-1.0-Universal
+license, whichever is more permissive.
