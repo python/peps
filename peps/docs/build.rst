@@ -10,7 +10,7 @@ submission to the PEP editors.
 
 The rest of this document assumes you are working from a local clone of the
 `PEPs repository <https://github.com/python/peps>`__,
-with **Python 3.9 or later** installed.
+with **Python 3.11 or later** installed.
 
 
 Render PEPs locally
