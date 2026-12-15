@@ -183,7 +183,7 @@ If the value is ``not None``, the cached result is returned. If it is
     # a ?? b
     _t if ((_t := a) is not None) else b
 
-.. _`spec-chaining`:
+.. _824-original-spec-chaining:
 
 Chaining
 ********
@@ -324,7 +324,7 @@ Security Implications
 
 There are no new security implications from this proposal.
 
-.. _pep0824-how-to-teach:
+.. _824-original-how-to-teach:
 
 How to Teach This
 =================
@@ -359,7 +359,7 @@ assignment, it evaluates the target only once. For example, in
 ``a[index()] ??= b``, ``index()`` is called only once. The right-hand
 side is evaluated only when the target's value is ``None``.
 
-.. _`how-to-chaining`:
+.. _824-original-how-to-chaining:
 
 Chaining
 --------
@@ -860,13 +860,13 @@ Change History
 
 * 31-Oct-2026:
 
-  - Added section on `Chaining <spec-chaining_>`_ to the specification.
+  - Added section on `Chaining <824-original-spec-chaining_>`_ to the specification.
   - Added `Add operator.coalesce`_ and `Add a combined ??:= operator`_
     as deferred ideas.
   - Added `Add protocol to customize coalesce behavior`_ as rejected
     idea.
 
-* 20-Oct-2026: Turned :ref:`pep0824-how-to-teach` into a mini-tutorial.
+* 20-Oct-2026: Turned :ref:`824-original-how-to-teach` into a mini-tutorial.
 
 
 Copyright
