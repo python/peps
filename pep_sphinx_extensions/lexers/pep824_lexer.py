@@ -21,9 +21,9 @@ class Py824Lexer(PythonLexer):
 
     tokens = {
         "expr": [
-            (r"\?\?(?=\s)", Operator.Word),
+            (r"\?\?(?!=)", Operator.Word),
             (r"otherwise\b", Operator.Word),
-            (r"\?", Operator),
+            (r"\?\?=", Operator),
             inherit,
         ],
     }
