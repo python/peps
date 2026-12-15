@@ -8,10 +8,10 @@ Appendix: PEP 824 - Original proposal
 
 .. important::
 
-    This is the original proposal for :pep:`824` **- None-coalescing
-    operators** as submitted to the Steering Council for deliberation.
+    This is the original proposal for :pep:`PEP 824 - None-coalescing
+    operators<824>` as submitted to the Steering Council for deliberation.
     It decided to only accept ``??``, while rejecting ``??=``. Please
-    see :ref:`PEP 824<824-acceptance-notice>` for the acceptance notice.
+    see :pep:`824#acceptance-notice` for the acceptance notice.
 
 Abstract
 ========
