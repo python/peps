@@ -455,9 +455,8 @@ The following is therefore merely meant as a suggestion.
 Reference Implementation
 ========================
 
-A reference implementation is available at
-https://github.com/cdce8p/cpython/tree/pep824-none-coalescing-operators.
-An online demo can be tested at https://pep823-and-pep824-demo.pages.dev/.
+A reference implementation is available here:
+`diff <https://github.com/python/cpython/compare/7d6e165ae77afeb73ed088c635151007d799a819...7ed41935f2f42141355f7eebe4d3abf9995f78ea>`__.
 
 
 Deferred Ideas
@@ -850,6 +849,11 @@ Footnotes
 
 Change History
 ==============
+
+* 15-Dec-2026:
+
+  - Replaced `Reference implementation`_ with link to diff with CPython.
+    Removed link to online demo.
 
 * 04-Nov-2026:
 
