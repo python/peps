@@ -37,5 +37,12 @@ const setPfTheme = (colourScheme = getColourScheme()) => {
     document.documentElement.dataset.pfTheme = isDark ? "dark" : ""
 }
 
+// Pygments follows media queries in auto mode, but Pagefind needs an explicit theme.
+prefersDark.addEventListener("change", () => {
+    if (getColourScheme() === "auto") {
+        setPfTheme()
+    }
+})
+
 // Update Pygments state (the page theme is initialised inline, see page.html)
 document.addEventListener("DOMContentLoaded", () => setColourScheme())
