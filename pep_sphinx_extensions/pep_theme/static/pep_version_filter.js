@@ -225,10 +225,10 @@
     const inserted = insertFilterUI(filterUI);
 
     if (inserted) {
-      // Apply initial filter
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved && saved !== "all") {
-        applyFilter(saved);
+      // Use the selection validated against the available versions.
+      const selected = filterUI.querySelector("#pep-version-select").value;
+      if (selected !== "all") {
+        applyFilter(selected);
       }
     }
   }
