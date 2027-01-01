@@ -13,31 +13,45 @@ Post-History: `16-Jul-2026 <https://discuss.python.org/t/pep-840-name-resolution
 Abstract
 ========
 
-There is a long-standing inconsistency in the way variable names are
-resolved in classes.  Several alternatives to resolve this
-inconsistency are discussed.
+Name resolution in Python class namespaces mixes dynamic lookup with
+lexical scoping, creating an asymmetry when a class body (or a nested
+annotation or type-parameter scope) inside a function reads a name before
+assigning or after deleting it.  This PEP compares documenting the status
+quo, falling back to globals on unbound free variables, and **lexical
+class-namespace fallback** (checking the class dictionary first, then
+falling back to standard Python lexical lookup).
+
+Based on an empirical study of 472,000 open-source Python files
+(almost 1M class definitions across 3,683 packages), unifying
+class-namespace reads to check the class dictionary followed by standard
+lexical scoping fixes the class-local versus free-variable asymmetry,
+eliminates split-brain method headers and comprehensions, requires no
+per-cell runtime fallback chains, and changes only a single latent
+``NameError`` bug in ``pytest`` alongside one Cython compiler scoping
+test.
+
 
 Motivation
 ==========
 
-Name resolution in a class namespace uses a partial dynamic lookup. A
+Name resolution in a class namespace uses a partial dynamic lookup.  A
 name can be either local or global depending on whether an assignment
-to the name has occured during the exection of the class body. If a
-name is used before assignment, it will be looked up in globals (and
-builtins).
+to it has executed in the class body.  If a name assigned in a class
+is read before assignment, Python looks it up in globals and builtins.
 
-If a class is defined within a function scope, a name may be resolved
-to the nearest enclosing scope. If name local to an enclosing scope,
-but the name is not bound, a NameError will occur.
+If a class is defined inside a function, a free variable in the class
+body resolves to the nearest enclosing scope that binds the name.  If
+that enclosing variable is unbound at runtime, Python raises
+``NameError`` without checking globals or builtins.
 
-The apparent consistency problem is that names may be both local and
-global in the same class block, but they cannot be both local and
-free. Or, name resolution behaves differently in a class depending on
-whether it is defined at the top-level or inside another block.  If a
-global variable exists, it can be used to resolve a free variable
-unless that variable is bound in an enclosing scope of the class.
+The resulting inconsistency is that a name can be both local and global
+in the same class block, but cannot be both local and free.  Put
+another way, a class resolves names differently depending on whether it
+sits at module level or inside a function, and a class-local read
+before assignment skips enclosing scopes even when a free variable
+would use them.
 
-Here is an example of resolution of a free variable in a class:
+Here is standard free-variable resolution in a nested class:
 
 >>> x = 0
 >>> def f(x):
@@ -46,17 +60,12 @@ Here is an example of resolution of a free variable in a class:
 ...     return A
 ...
 >>> A = f(1)
->>> A.a  # the value of the parameter x, not the global x
+>>> A.a  # resolves to f's parameter x, not global x
 1
 
-The variable x is resolved to the parameter of the function x. The
-global is ignored. This behavior is the standard name resolution
-defined in :pep:`227` and :pep:`3104`.
-
-If x is used as a local variable, the behavior is different at the
-top-level and inside another block. If the same code also uses x as a
-local variable, then the initial reference to x is resolved
-differently.
+Here ``x`` resolves to ``f``'s parameter according to :pep:`227` and
+:pep:`3104`, ignoring the global ``x``.  Adding a later assignment to
+``x`` in ``A``, however, changes the initial reference:
 
 >>> x = 0
 >>> def f(x):
@@ -66,15 +75,12 @@ differently.
 ...     return A
 ...
 >>> A = f(1)
->>> A.a  # the value of the global x, not the parameter x
+>>> A.a  # resolves to global x, skipping f's parameter x
 0
 
-The first reference to x is no longer bound to the local variable x
-defined in f, but instead uses the global variable.
-
-The set of namespaces consulted are determined lexically, but it
-cannot be determined statically whether a particular reference will be
-resolved using the global namespace.
+Because ``x`` is assigned in ``A``, the first reference skips ``f``
+and reads the global ``x``.  Worse, whether a lookup uses the global
+namespace can depend on runtime control flow:
 
 >>> x = 0
 >>> def f(var):
@@ -90,65 +96,293 @@ resolved using the global namespace.
 >>> A1.a, A2.a
 (0, 10)
 
+Recent scoping additions have amplified this split inside single
+expressions and method signatures.  When a class inside a function binds
+``x`` after defining a method or comprehension:
+
+>>> x = "global"
+>>> def outer():
+...     x = "enclosing"
+...     class C:
+...         def m[U: x](self, a: x = x) -> x:
+...             return x
+...         early_ann = m.__annotations__["a"]
+...         comp = [(x, item) for item in (x, "lit")]
+...         x = "class"
+...     return C
+...
+>>> C = outer()
+>>> (C.early_ann, C.m.__defaults__[0], C().m(None), C.comp)
+('global', 'global', 'enclosing', [('enclosing', 'global'), ('enclosing', 'lit')])
+
+In a single method header, ``a: x`` and ``= x`` read global ``x``
+while ``return x`` reads enclosing ``x``; in a single comprehension, the
+body element ``x`` reads enclosing ``x`` while the outermost iterable
+``(x, "lit")`` reads global ``x``.
+
 
 Background
 ==========
 
-The Python 2.0 definition specifies exactly three namespaces to
-check for each name -- the local namespace, the global namespace,
-and the builtin namespace. Starting with Python 2.1, lexical scoping
-was used and free variables could be resolved to a binding in an
-enclosing scope. Class namespaces were a special case, and free variables
-were not resolved in enclosing scopes. They used special LOAD_NAME /
-STORE_NAME opcodes that explicit checked local and global namespaces.
+Python 2.0 checked three namespaces for each name: local, global, and
+builtin.  Python 2.1 (:pep:`227`) introduced lexical scoping so nested
+functions could capture variables from enclosing scopes, but class
+namespaces remained a special case using ``LOAD_NAME`` and
+``STORE_NAME`` to check only locals, globals, and builtins.
 
-In Python 3.4, free variables in classes were resolved in enclosing scopes,
-but a local variable used before assignment was still resolved in the global
-scope. The language specification was not updated at this time, so it
-still specifies the pre-3.4 behavior:
+Python 3.4 changed free variables in class bodies to resolve in
+enclosing function scopes (`cpython#53472
+<https://github.com/python/cpython/issues/53472>`__), while leaving
+class-local variables read before assignment to fall back only to
+globals and builtins.  The Language Reference was never updated and
+still describes pre-3.4 behavior:
 
-  A class definition is an executable statement that may use and define names.
-  These references follow the normal rules for name resolution with an exception
-  that unbound local variables are looked up in the global namespace.
+  A class definition is an executable statement that may use and define
+  names.  These references follow the normal rules for name resolution
+  with an exception that unbound local variables are looked up in the
+  global namespace.
 
-Class namespaces and top-level module namespaces both use LOAD_NAME / STORE_NAME
-opcodes that reflect the early local / global / builtin scoping rules. Class
-namespaces are also special, because the class namespace become the attributes
-of the class object. Given these differences, the different scoping rules for
-classes weren't considered when :pep:`227` was written.
+Because class namespaces become class attributes at runtime and can be
+manipulated dynamically through ``locals()`` or custom mappings, their
+scoping rules diverged from functions early on.  Similar ambiguity led
+to conflicting resolutions on `cpython#36300
+<https://github.com/python/cpython/issues/36300>`__ (closed in 2002)
+and `cpython#53472
+<https://github.com/python/cpython/issues/53472>`__ (opened in 2010).
 
-A bug was filed in 2002. The PEP author closed the bug with the
-comment, "Just don't write code that abuses the wart."
-https://github.com/python/cpython/issues/36300
-Another bug was filed in 2010, leading the same author to suggest a change.
-https://github.com/python/cpython/issues/53472
-Apparently, inconsistent behavior in namespaces can lead to
-inconsistent responses to identical bugs.
+More recent features—:pep:`695` type parameters and ``type`` aliases,
+:pep:`649` and :pep:`749` deferred ``__annotate__`` functions, and
+:pep:`709` inlined comprehensions—added implicit scopes inside class
+bodies that can see the enclosing class dictionary.  To match class-body
+behavior, CPython's symbol table explicitly forces class-shadowed names
+in those child scopes to ``GLOBAL_IMPLICIT`` when they are not declared
+``nonlocal``.
 
-Proposal
-========
 
-There are several alternatives we could choose among. A few simple
-alternatives seem wrong. We could revert to pre-3.4 behavior, but it
-was surprising the free variables did not work in class scopes. We
-could keep the current behavior, but it is seems inconsistent.
+Specification
+=============
 
-One approach is to make class namespaces work more like function
-namespaces. If a local variable is used at a time when it is not
-bound, it raises a NameError. This rule is simple and consistent. The
-primary drawback of this approach is that it will break code. Code
-that depends on this feature is inscrutable, depending on the reader
-to understand whether the local or global reference was
-intended. Inscrutable, though, is not the same as undefined or broken
+Every non-``global`` name read inside a class body, or inside a child
+scope that can see the enclosing class namespace (:pep:`649`
+``__annotate__`` functions, :pep:`695` type-parameter bounds/defaults,
+and class-scoped ``type`` aliases), resolves as follows:
 
-Another approach is to change the behavior of free variable
-resolution to use the global namespaces when a name is unbound. If
-current code would raise a NameError, because a variable was unbound
-in the enclosing scope, it would be resolved in the global namespace.
+1. **Class dictionary first:** Look up the name in the active class
+   namespace mapping (``locals()`` during class execution, or the
+   captured ``__classdict__`` cell for deferred scopes).  If present,
+   return that value.
+2. **Standard Python lexical lookup:** Otherwise, resolve the name using
+   Python's normal static lexical scoping rules (ignoring the class
+   body's own bindings):
 
-There is a third approach that is a subtle variant of the second. If
-a local variable is unbound, and that variable has a binding in an
-enclosing scope, use that namespace rather than the global namespace.
+   - If any enclosing function-like scope statically binds the name
+     (``x`` is in the enclosing lexical ``bound`` set), load the cell
+     from the **nearest** enclosing scope that binds it.  If that cell
+     is currently unbound (for example, conditionally assigned on an
+     untaken branch or deleted with ``del``), raise ``NameError``,
+     without skipping past it to outer scopes, globals, or builtins.
+   - Otherwise, check module globals and then builtins, raising
+     ``NameError`` if absent.
+
+3. **Explicit ``global`` and ``nonlocal`` unchanged:** A name declared
+   ``global`` in the class body remains ``GLOBAL_EXPLICIT`` in both the
+   class body and its class-seeing child scopes (``LOAD_GLOBAL``).  A
+   name declared ``nonlocal`` in the class body binds directly to the
+   nearest enclosing function cell (``LOAD_DEREF`` / ``STORE_DEREF``),
+   and deleting it clears that cell so subsequent reads raise
+   ``NameError``.
+4. **Enclosing rules unchanged:** Class namespaces still do **not**
+   enclose nested functions, methods, lambdas, or comprehension/generator
+   bodies (only the outermost iterable of a comprehension or generator
+   expression runs in the class namespace).  Regular functions and
+   comprehensions preserve ``UnboundLocalError`` and ``NameError``
+   unchanged.
+5. **Augmented assignment in class bodies:** An augmented assignment
+   targeting a simple name (such as ``x += [2]``) in a class body counts
+   as both a read (``USE``) and a class-local binding (``DEF_LOCAL``),
+   so reading the initial value follows rules 1–2 before binding the
+   result in the class dictionary.
+
+
+Options Considered
+==================
+
+This section evaluates the viable designs and summarizes the findings of
+an empirical study across 471,696 Python files (968,719 class
+definitions) spanning 3,683 open-source packages, including Django,
+NumPy, PyTorch, SQLAlchemy, and SymPy.  Across all 968,719 open-source
+classes, Approach 2 introduces zero behavioral changes on bound
+variables, and under Approach 3-Lexical the only real-world behavioral
+difference observed fixes a latent ``NameError`` bug in ``pytest`` (with
+the sole other match being a Cython compiler scoping test).
+
+Status Quo (Documentation Only)
+-------------------------------
+
+Keep Python's current behavior and update the Language Reference to state
+the post-3.4 rules explicitly: a name bound in the class body skips
+enclosing scopes when unbound and checks globals and builtins; a name
+unbound in the class body checks any enclosing function scope that binds
+it and raises ``NameError`` if that variable is unbound at runtime.
+
+Keeping the status quo preserves full backward compatibility, at the
+cost of leaving both the ``x = x`` skip and the split-brain method
+header and comprehension behavior in the language.
+
+Approach 2: Unbound Free Variables Fall Back to Globals and Builtins
+--------------------------------------------------------------------
+
+Keep current ``LOAD_NAME`` semantics for class-local names, so reading
+a class-local variable before assignment or after ``del`` continues to
+check globals and builtins while skipping enclosing scopes.  Change only
+free-variable resolution in class bodies: when a name is absent from the
+class dictionary and unbound in the enclosing function cell, fall back
+to globals and builtins instead of raising ``NameError``.
+
+Approach 2 introduces zero behavioral changes on bound code across all
+968,719 open-source classes and requires no extra closure cells.
+However, it preserves the asymmetry in ``def f(x): class Test: x = x``,
+where the right-hand side continues to read the global ``x`` rather than
+``f``'s parameter, and it silently converts unbound enclosing ``NameError``
+failures into global lookups.
+
+Approach 3: Class-Dictionary Lookup Followed by Lexical Scoping (Recommended)
+-----------------------------------------------------------------------------
+
+Apply one uniform rule to every non-``global`` reference in a class
+namespace (class bodies, :pep:`649` annotations, and :pep:`695` type
+parameters and type aliases): check the class dictionary first, and on a
+miss fall back to Python's standard lexical lookup.
+
+Today's asymmetry stems from a single compiler special case in
+``Python/symtable.c``:
+
+- For a name **unbound** in the class body, the compiler emits
+  ``LOAD_FROM_DICT_OR_DEREF`` (when an enclosing function binds it) or
+  ``LOAD_NAME`` / ``LOAD_FROM_DICT_OR_GLOBALS`` (otherwise).
+- For a name **bound** in the class body (``DEF_BOUND`` without
+  ``DEF_NONLOCAL``), the class body emits ``LOAD_NAME`` (which skips
+  enclosing functions entirely) and class-seeing child scopes are forced
+  to ``GLOBAL_IMPLICIT`` (``LOAD_FROM_DICT_OR_GLOBALS``).
+
+Removing that ``DEF_BOUND`` override and routing class-body reads of
+enclosing-bound names through ``LOAD_FROM_DICT_OR_DEREF`` collapses the
+two paths into a single rule:
+
++---------------------------+----------------------------------+------------------------------------------+
+| Model                     | Lookup on Class-Dict Miss        | Unbound Nearest Enclosing Cell           |
++===========================+==================================+==========================================+
+| Pre-PEP 840               | Split: ``G → B`` if class-bound; | Raises ``NameError`` if not class-bound; |
+|                           | else ``nearest_cell``            | skips enclosing altogether if class-bound|
++---------------------------+----------------------------------+------------------------------------------+
+| Approach 3-Lexical (Rec.) | **Uniform:** ``lexical(x)``      | **Always raises ``NameError``** (matches |
+|                           | (``nearest_cell``, else ``G→B``) | ``def``, ``lambda``, and comprehensions) |
++---------------------------+----------------------------------+------------------------------------------+
+| Dynamic ``ob_fallback``   | ``cell → cell.fb → … → G → B``   | **Silently bypasses** empty cell to      |
+| (Rejected variant)        |                                  | outer enclosing / globals / builtins     |
++---------------------------+----------------------------------+------------------------------------------+
+
+This unified lexical rule fixes all split-brain scoping cases—such as
+method headers ``def m[U: x](self, a: x = x) -> x: return x`` and
+comprehensions ``[(x, item) for item in (x, 'lit')]`` inside a class
+that binds ``x``—without changing how enclosing free variables work
+anywhere else in Python.
+
+Across 968,719 open-source classes, Approach 3-Lexical introduces zero
+regressions in library or application code: the only real-world
+behavioral difference observed fixes a latent ``NameError`` bug in
+``pytest``, and the sole other match across the entire study (2 of
+968,719 open-source classes, 0.00021%) is a Cython compiler scoping
+test:
+
+- In ``pytest`` (``_pytest/pytester.py``, ``Pytester.runpytest_inprocess``),
+  a nested class ``reprec`` writes ``ret = ret`` inside an exception
+  handler where ``ret`` is bound in the enclosing method and nowhere at
+  module level.  Current Python and Approach 2 raise ``NameError`` if
+  that branch runs; Approach 3-Lexical resolves ``ret`` to the enclosing
+  method, fixing the latent bug.
+- In Cython's test suite (``pyclass_scope_T671.py``), a compiler scoping
+  test defines module ``A = 1234``, outer ``A = a``, and inner
+  ``class X: A = A``, explicitly asserting that ``simple_inner(4321).A``
+  is ``1234``.  Approach 3-Lexical evaluates it to ``4321``.
+
+Comparison Summary
+------------------
+
+The table below contrasts the options across the key scenarios and
+implementation footprint.
+
++----------------------+------------------+----------------+-------------------------+-----------------------+
+| Option               | ``x = x`` in     | ``del x`` in   | Unbound enclosing cell  | Implementation        |
+|                      | ``def f(x)``     | nested class   | in nested class         | footprint             |
++======================+==================+================+=========================+=======================+
+| Status quo           | Global           | Global         | ``NameError`` (unshadow)| Baseline              |
+|                      |                  |                | Global (if shadowed)    |                       |
++----------------------+------------------+----------------+-------------------------+-----------------------+
+| Approach 2           | Global           | Global         | Global / builtin        | Eval-loop + fallback  |
++----------------------+------------------+----------------+-------------------------+-----------------------+
+| Approach 3-Dynamic   | Enclosing        | Enclosing      | Outer / global / builtin| ``ob_fallback`` cells |
+| (Rejected)           |                  |                | (bypasses empty cell)   | (~370 net C LOC)      |
++----------------------+------------------+----------------+-------------------------+-----------------------+
+| Approach 3-Lexical   | Enclosing        | Enclosing      | **``NameError``**       | **Compile-time only** |
+| **(Recommended)**    |                  |                | (matches ``lambda``/def)| **(~50 net C LOC)**   |
++----------------------+------------------+----------------+-------------------------+-----------------------+
+
+
+Effects of Behavior Changes
+===========================
+
+Changing class-namespace resolution affects several Python features and
+compiler invariants.  This section examines each interaction under
+Approach 3-Lexical and the alternative designs.
+
+Read-Before-Assign and Self-Aliasing
+------------------------------------
+
+Reading a module global or builtin before binding the same name in a
+class body is widespread in real Python code.  Common idioms include
+re-exporting module functions as class attributes (``fmt = fmt`` in
+``great_tables`` or ``make_ref_rdm1 = make_ref_rdm1`` in ``pyscf``),
+wrapping functions with descriptors
+(``flatten = staticmethod(flatten)`` in ``optree``), binding backend
+classes (``Database = Database`` in ``django``), evaluating default
+arguments on methods (``def f(x=x):``), and subclassing an outer class
+of the same name (``class AbbreviationReplacer(AbbreviationReplacer):``
+in ``pysbd``).
+
+Under Approach 2, module-level and function-nested behavior stay
+unchanged.  Under Approach 3-Lexical, module-level classes behave
+identically to today, while function-nested classes prefer the enclosing
+binding over globals—changing only the two open-source cases noted
+above.
+
+Deferred Annotations (PEP 649 and PEP 749)
+------------------------------------------
+
+Under :pep:`649`, class annotations compile into an ``__annotate__``
+function whose symbol-table scope can see the class namespace.  Today,
+65,366 open-source files (13.9% of the open-source corpus) use
+``from __future__ import annotations``, keeping annotations as
+unevaluated strings.  Once evaluated under :pep:`649`, self-referential
+annotations (such as ``SeaBreezeAPI: type[SeaBreezeAPI]`` in
+``seabreeze``, ``EmissionModule: EmissionModule`` in ``UnityPy``,
+``Headers: Headers | None`` in ``moto``, and ``bytes: bytes`` or
+``type: type`` fields on dataclasses) trigger read-before-assign
+fallback like any other class-body expression.
+
+Under Approach 3-Lexical, class bodies and class-seeing deferred scopes
+(:pep:`649` annotations and :pep:`695` type parameters and ``type``
+aliases) emit ``LOAD_FROM_DICT_OR_DEREF`` uniformly whenever an
+enclosing function binds the name.  Thus an annotation, type-parameter
+bound, default argument, and method body all consult the same lexical
+chain when the class dictionary lacks the name, whereas Approach 2
+continues to skip enclosing scopes when the class also binds the name.
+
+Deleting Class Locals (``del x``)
+---------------------------------
+
+Deleting a local variable inside a class body highlights the difference
+between Approaches 2 and 3-Lexical:
 
 >>> x = 0
 >>> def f():
@@ -156,26 +390,269 @@ enclosing scope, use that namespace rather than the global namespace.
 ...     class A:
 ...         x = 2
 ...         del x
-...         a = x # Should this use f's local or global?
+...         a = x
 ...     return A
 ...
->>> A = f()
->>> A.a
-?
+>>> f().a  # Current / A2: 0; A3-Lexical: 1
 
-If a local variable is unbound and it can be resolved in another
-namespace anyway, why only the global namespace? Why not use the
-full set of standard name resolution rules?
+At module level, ``del x`` or ``del locals()['x']`` falls back to
+globals under current Python, Approach 2, and Approach 3-Lexical (one
+explicit Cython test case).  Inside a function, Approach 2 still jumps
+from ``A`` directly to global ``0``, while Approach 3-Lexical falls back
+to ``f``'s bound ``1``, restoring the value that ``x`` held before
+``x = 2`` shadowed it.
 
-This option seems most consistent, but makes the implementation more
-complicated. It can't be statically determinted whether a variable is
-bound at a particular point, so we would need to allocate a cell for
-any local variable of the class that shadows a local variable in an
-enclosing scope. Since dynamic manipulation of local variables is
-unusual, we would expect the extra closures required to almost always
-be unused. It would nonetheless be a somewhat unusual case-- a nested
-class definition that has a local variable that shadows a local
-variable in an enclosing scope.
+Unbound Enclosing Variables and ``NameError`` Handling
+------------------------------------------------------
+
+PEP 840 affects only class namespaces; ordinary functions preserve
+``UnboundLocalError`` on unbound local reads.  Inside a class nested in
+a function, an enclosing variable bound only on an untaken branch
+creates a cell that is empty when the class executes:
+
+>>> x = "global"
+>>> def f(cond):
+...     if cond:
+...         x = "enclosing"
+...     class A:
+...         a = x
+...     return A
+...
+
+When ``cond`` is false, current Python raises ``NameError`` because
+``f`` statically owns ``x`` and its cell is unbound.  Approach 2
+bypasses that empty cell to read ``"global"``, which can mask bugs or
+silence intentional ``NameError`` guards (12 ``try ... except
+NameError`` or ``assertRaises(NameError)`` guards appear around or
+inside class definitions in open-source tests across packages such as
+``aenum``, ``cython``, ``openpyxl``, ``pydantic_settings``, and
+``pygame``).
+
+Approach 3-Lexical preserves ``NameError`` whenever the nearest
+enclosing scope binds the name in its static scope and leaves the cell
+unbound at runtime—matching ``def``, ``lambda``, and comprehensions
+inside ``f``.  Moreover, if ``A`` also assigns ``x`` later (``a = x;
+x = "class"``), pre-PEP 840 silently jumped to ``"global"``, hiding the
+unbound variable in ``f``, whereas Approach 3-Lexical raises
+``NameError`` consistently whether or not ``A`` binds ``x``.
+
+Comprehensions and Generator Expressions (PEP 709)
+--------------------------------------------------
+
+:pep:`709` inlines list, set, and dictionary comprehensions into their
+enclosing frame's bytecode while preserving Python 3 scoping rules.
+Inside a class body, only the outermost iterable of an inlined
+comprehension or generator expression resolves in the class namespace;
+the comprehension body still skips the class dictionary, just as a
+generator expression's separate function frame does.
+
+Consider ``gunicorn.arbiter.Arbiter``, which defines ``def signal(self,
+sig, frame)`` alongside:
+
+.. code-block:: python
+
+   SIGNALS = [getattr(signal, "SIG%s" % x) for x in ...]
+   SIG_NAMES = dict(
+       (getattr(signal, name), name[3:].lower()) for name in dir(signal)
+       if name[:3] == "SIG" and name[3] != "_"
+   )
+
+In ``SIG_NAMES``, ``dir(signal)`` is the outermost iterable and runs in
+the class namespace before ``def signal`` executes, so Approaches 2
+and 3-Lexical fall back to the module ``signal`` (or enclosing scopes
+first under Approach 3-Lexical), just as current Python does.  The body
+expression ``getattr(signal, ...)`` in both ``SIGNALS`` and
+``SIG_NAMES`` continues to skip the class dictionary under every option.
+Across the open-source corpus, only four comprehension or generator
+expression references to class-bound names appear (two in ``gunicorn``,
+one ``pylint`` test, and one ``seaborn`` test).  Unlike dynamic
+``ob_fallback`` chaining, Approach 3-Lexical also keeps the outermost
+iterable and the comprehension body consistent when an enclosing cell is
+unbound: both raise ``NameError``.
+
+Dynamic Class Namespaces
+------------------------
+
+Classes frequently populate or customize their namespace dynamically via
+``Enum``, custom metaclasses, ``__prepare__``, ``locals()`` mutations,
+or ``exec`` and ``eval``.  The open-source corpus contains 30,437 such
+classes (22,638 ``Enum`` subclasses, 7,719 custom metaclasses, 30
+``exec`` or ``eval`` calls, 27 ``__prepare__`` definitions, 13
+``locals()`` mutations, and 10 ``Enum`` ``_ignore_`` declarations).  Of
+these, 137 (139 under :pep:`649`) are nested in a function with a
+shadowed enclosing name—19 in library code, such as
+``matplotlib.pyplot`` using ``locals().update(vars(module))`` inside a
+nested backend class.
+
+Because Approaches 2 and 3-Lexical look up names in the runtime class
+mapping first, dynamic bindings take precedence automatically, and
+custom ``__prepare__`` mappings that raise errors other than
+``KeyError`` propagate those errors unchanged.
+
+``global``, ``nonlocal``, and Augmented Assignment in Class Bodies
+------------------------------------------------------------------
+
+Both ``global`` and ``nonlocal`` are already legal in class bodies
+(observed 30 times across 11 packages, such as
+``torch.backends.opt_einsum``, and never paired with class annotations
+or :pep:`695` type aliases).  They bind reads and writes directly to
+module globals or an enclosing cell without creating a class attribute,
+so they cannot serve as a substitute for binding ``A.x = outer_x`` on
+the class.  Under Approach 3-Lexical, ``nonlocal x`` continues to bind
+directly to the nearest enclosing function cell (``LOAD_DEREF`` /
+``STORE_DEREF``), so reading an unbound or deleted ``nonlocal`` variable
+raises ``NameError`` just as in nested functions.
+
+For augmented assignment targeting a simple name (such as ``x += [2]``)
+in a class body, the compiler marks the name as read (``USE``) as well
+as class-local (``DEF_LOCAL``).  Inside ``def f(): x = [1]; class C:
+x += [2]``, the read checks the class dictionary and then ``f``'s
+enclosing ``x`` before binding ``C.x``, matching ``x = x + [2]`` and
+module-level ``x += [2]``.
+
+Implementation Cost of Approach 3-Lexical
+-----------------------------------------
+
+Approach 3-Lexical is a compile-time-only change (~50 net lines of C
+across 4 files: ``Python/symtable.c``, ``Python/compile.c``,
+``Python/codegen.c``, and ``Include/internal/pycore_compile.h``).  It
+reuses CPython's existing ``LOAD_FROM_DICT_OR_DEREF`` instruction
+unchanged, with **zero** changes to ``PyCellObject``, **zero** new frame
+or code flags, **zero** bytecode or Tier-2 executor changes, and
+**zero** filtering in ``locals()`` or ``symtable``.
+
+As with ``lambda`` and nested functions, an enclosing function
+allocates a standard closure cell only when the class (or a
+class-seeing child scope such as :pep:`649` annotations or :pep:`695`
+type parameters) actually reads the shadowed name.  Write-only class
+attributes and bare annotations allocate zero cells.
+
+Empirical data confirms this cost is negligible in practice:
+
+- Across 968,719 open-source classes, 2,092 ``(function, nested_class,
+  name)`` shadowing pairs exist across 1,592 classes.  Of those, 98.9%
+  (2,068 pairs in default mode; 98.8% under :pep:`649`) only assign or
+  annotate the name and allocate zero cells.
+- Only 24 open-source classes in default mode (25 under :pep:`649`, or
+  0.0026%) promote an enclosing variable to a closure cell, and only 5
+  (0.00052%, in libraries ``pytest``, ``astropy``, ``cffi``, ``pyscf``,
+  and ``scenic``) are in non-test library code.
+
+
+Backwards Compatibility
+=======================
+
+Approach 2 introduces zero behavioral changes on bound variables across
+all 968,719 open-source classes; it changes behavior only when a nested
+class reads an unbound enclosing cell, replacing ``NameError`` with
+global or builtin lookup.
+
+Approach 3-Lexical introduces zero regressions in library or application
+code across 968,719 open-source classes: the only real-world behavioral
+difference observed fixes a latent ``NameError`` bug in ``pytest``
+(``_pytest/pytester.py``), and the sole other match (2 of 968,719
+open-source classes, 0.00021%) is a Cython compiler scoping test.
+Unlike Approach 2 and dynamic cell chaining, Approach 3-Lexical also
+preserves ``NameError`` whenever an enclosing function binds a name
+(such as ``if cond: x = ...`` or ``del x``) and leaves it unbound at
+runtime, matching ``def``, ``lambda``, and comprehensions.  Both options
+avoid the late release-freeze timing and comprehension-versus-generator
+divergence that blocked the :pep:`709` scoping change.
+
+
+Rejected Ideas
+==============
+
+Dynamic ``ob_fallback`` Cell Chaining (Full Approach 3)
+-------------------------------------------------------
+
+An earlier prototype of Approach 3 chained closure cells dynamically via
+a ``PyCellObject.ob_fallback`` pointer so that if the nearest enclosing
+function's cell was empty at runtime (because the variable was bound on
+an untaken branch or deleted with ``del``), a class-namespace lookup
+would walk past the unbound cell to outer function scopes, globals, and
+builtins.
+
+We reject dynamic cell chaining in favor of **Approach 3-Lexical** for
+three reasons:
+
+1. **Silent bypass of unbound and deleted intermediate locals:** When an
+   enclosing function ``middle`` declares ``x`` conditionally or deletes
+   it, dynamic chaining silently skips ``middle`` even when the nested
+   class never binds ``x`` itself:
+
+   >>> x = "global"
+   >>> def outer():
+   ...     x = "outer"
+   ...     def middle():
+   ...         if False:
+   ...             x = "middle"
+   ...         class C:
+   ...             direct = x
+   ...             comp = [x for _ in (1,)]   # NameError
+   ...             lam = (lambda: x)()        # NameError
+   ...         return C
+   ...     return middle()
+
+   Under dynamic cell chaining, ``C.direct`` evaluates to ``"outer"``
+   while the comprehension and lambda on the very next lines inside the
+   same class raise ``NameError`` (and ``del x`` in ``middle`` leaks to
+   ``"global"``).  Under Approach 3-Lexical, ``direct``, ``comp``, and
+   ``lam`` all agree and raise ``NameError``—preserving a single lexical
+   scoping rule across ``class``, ``def``, ``lambda``, and
+   comprehensions.
+
+2. **``nonlocal`` deletion resurrection:** With dynamic chaining,
+   ``nonlocal x; x = "cls"; del x; y = x`` inside a class resurrects an
+   outer function's ``x`` after ``del x`` clears the target cell,
+   diverging from ``nonlocal`` in nested functions.  Under Approach
+   3-Lexical, ``del x`` leaves the cell empty and ``y = x`` raises
+   ``NameError``.
+
+3. **Unnecessary runtime and ABI complexity:** Dynamic cell chaining adds
+   an ``ob_fallback`` field to every ``PyCellObject``, introduces
+   ``CO_FAST_FALLBACK`` and ``DEF_FREE_FALLBACK`` flags, requires
+   ``MAKE_CELL`` to link fallback chains, modifies
+   ``LOAD_FROM_DICT_OR_DEREF`` and ``_PyEval_LoadName``, and requires
+   ``locals()`` and ``symtable`` to filter out fallback-only free
+   variables (~370 net lines of C across 13 hand-written C files plus 5
+   generated opcode/executor files).  Approach 3-Lexical reuses
+   CPython's existing ``LOAD_FROM_DICT_OR_DEREF`` instruction unchanged
+   in ~50 net lines of compile-time C across 4 files, with zero changes
+   to ``PyCellObject``, frames, bytecode, or ``locals()``.
+
+Approach 1: Pure Lexical Binding in Class Scopes
+------------------------------------------------
+
+Making class locals behave like function locals—raising ``NameError`` on
+any read before assignment or after ``del``—is easy to discount.
+Idioms like ``x = x`` (or ``fmt = fmt``, ``staticmethod(fn)``, and
+dataclass fields named ``type`` or ``bytes``) are widespread:
+
+>>> x = 0
+>>> class A:
+...     x = x  # NameError under pure lexical binding
+
+Across 968,719 open-source classes, pure lexical binding breaks 2,737
+class definitions today across 337 packages (rising to 2,884 across 350
+packages under :pep:`649` deferred annotations), ruling it out
+immediately.
+
+Reverting to Pre-3.4 Behavior
+-----------------------------
+
+Returning to Python 3.3 rules (ignoring enclosing function scopes in
+class bodies) avoids the local-versus-free asymmetry only by breaking
+every nested class that captures a parameter or enclosing variable.
+
+Explicit Namespace Qualification or Existing Keywords
+-----------------------------------------------------
+
+Requiring prefixes such as ``global.x``, ``nonlocal.x``, or ``class.x``
+would make intent explicit only at the cost of a sweeping syntax break.
+Relying on ``global`` or ``nonlocal`` statements inside class bodies
+also fails, because those statements prevent the name from becoming an
+attribute of the class.
 
 
 Copyright
